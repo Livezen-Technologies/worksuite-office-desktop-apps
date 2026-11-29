@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  CLOUD, activeOrg, authorizeUrl, checkIdToken, checkMetadata, cloudConfig, cloudSecretKey, cloudState, isCloudUrl, jwtClaims, orgsOf,
+  CLOUD, activeOrg, authorizeUrl, checkIdToken, checkMetadata, cloudConfig, cloudConfigFor, cloudSecretKey, cloudState, isCloudUrl, jwtClaims, nativeIssuer, orgsOf,
   readCallback, tokenForm, tokensOf, workspaceSignInUrl,
 } from "./cloud-logic.js";
 
@@ -37,6 +37,21 @@ test("discovery: Cloud's own issuer and API are taken, anything else falls back 
                    { issuer: CLOUD.issuer, api: CLOUD.api });
   assert.deepEqual(cloudConfig({ ...doc, deployment: "ENTERPRISE" }), { issuer: CLOUD.issuer, api: CLOUD.api });
   assert.deepEqual(cloudConfig(null), { issuer: CLOUD.issuer, api: CLOUD.api });
+});
+
+test("SSO Phase D: OneAuth's answer for Office names the issuer of new sign-ins, only on Cloud's own hosts", () => {
+  const AUTH = "https://auth.worksuitecloud.com";
+  const native = { schema: 1, client_id: "worksuite-office", issuer: AUTH + "/", accepted_issuers: [ISS, AUTH], ttl: 300 };
+  assert.equal(nativeIssuer(native), AUTH);
+  assert.equal(nativeIssuer({ ...native, issuer: "https://evil.example" }), null);
+  assert.equal(nativeIssuer({ ...native, client_id: "worksuite-desktop" }), null);
+  assert.equal(nativeIssuer({ error: { code: "NOT_FOUND" } }), null);
+  assert.equal(nativeIssuer(null), null);
+  const doc = { product: "WorkSuite", deployment: "CLOUD", auth: { mode: "oidc", issuer: ISS }, endpoints: { api: "https://worksuitecloud.com/api" } };
+  assert.deepEqual(cloudConfigFor(doc, native), { issuer: AUTH, api: "https://worksuitecloud.com/api" });
+  // an older Cloud (no answer): the discovery document decides, as before
+  assert.deepEqual(cloudConfigFor(doc, null), { issuer: ISS, api: "https://worksuitecloud.com/api" });
+  assert.deepEqual(cloudConfigFor(null, null), { issuer: CLOUD.issuer, api: CLOUD.api });
 });
 
 test("metadata: same issuer, endpoints on the issuer's origin, S256", () => {
