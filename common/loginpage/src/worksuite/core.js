@@ -55,7 +55,7 @@ const utils = { Lang: L, defines: { FileFormat } };
 
 import { WEB_OPEN, driveCacheKey } from './clouds-logic.js';
 import {
-    CLOUD, META_TTL, activeOrg, authorizeUrl, checkIdToken, checkMetadata, cloudConfig, cloudSecretKey, cloudState, gatewayHandoff,
+    CLOUD, META_TTL, activeOrg, authorizeUrl, checkIdToken, checkMetadata, cloudConfigFor, cloudSecretKey, cloudState, gatewayHandoff, isCloudUrl,
     gatewayOf, orgsOf, readCallback, tokenForm, tokensOf, workspaceSignInUrl,
 } from './cloud-logic.js';
 
@@ -1058,16 +1058,40 @@ import {
         return !(policy && policy.lockServer && normalizeServer(policy.server));
     }
 
-    /* Cloud's addresses (discovery document, only Cloud's own hosts) and the issuer's checked metadata, kept a day */
+    /*
+     * Where NEW sign-ins go: Cloud's addresses (discovery document, only Cloud's own hosts; OneAuth's answer for
+     * this app first, SSO Phase D) and that issuer's checked metadata, kept a day.
+     */
     async function cloudMeta(again) {
         const kept = readJson(localStorage, LS_CLOUD_META, null);
         if (!again && kept && kept.meta && kept.config && Date.now() - kept.at < META_TTL) return kept;
         const doc = await http('GET', CLOUD.site + CLOUD.discovery).catch(() => null);
-        const config = cloudConfig(doc && doc.status === 200 ? doc.json : null);
+        const base = cloudConfigFor(doc && doc.status === 200 ? doc.json : null, null);
+        const native = await http('GET', base.api + CLOUD.native).catch(() => null);
+        const config = cloudConfigFor(doc && doc.status === 200 ? doc.json : null, native && native.status === 200 ? native.json : null);
         const res = await http('GET', config.issuer + '/.well-known/openid-configuration');
         if (res.status !== 200) throw new Error(L.wsCloudUnavailable);
         const out = { config: config, meta: checkMetadata(res.json, config.issuer), at: Date.now() };
         writeJson(localStorage, LS_CLOUD_META, out);
+        return out;
+    }
+
+    /*
+     * The checked metadata of the issuer an EXISTING sign-in was made under (account.issuer, pending.issuer):
+     * refreshes, userinfo and revocation go there, because OneAuth refuses a refresh at another issuer. Moving
+     * new sign-ins (cloudMeta) therefore never signs anybody out. Kept a day per issuer.
+     */
+    async function issuerMeta(issuer) {
+        const found = await cloudMeta().catch(() => null);
+        if (found && found.meta.issuer === issuer) return found;
+        const key = LS_CLOUD_META + ':' + issuer;
+        const kept = readJson(localStorage, key, null);
+        if (kept && kept.meta && Date.now() - kept.at < META_TTL) return kept;
+        if (!isCloudUrl(issuer)) throw new Error(L.wsCloudUnavailable);
+        const res = await http('GET', issuer + '/.well-known/openid-configuration');
+        if (res.status !== 200) throw new Error(L.wsCloudUnavailable);
+        const out = { config: { issuer: issuer, api: found ? found.config.api : CLOUD.api }, meta: checkMetadata(res.json, issuer), at: Date.now() };
+        writeJson(localStorage, key, out);
         return out;
     }
 
@@ -1114,7 +1138,7 @@ import {
         try {
             const back = readCallback(params, pending.issuer);
             if (back.error) throw cloudCallbackError(back);
-            const found = await cloudMeta();
+            const found = await issuerMeta(pending.issuer);
             if (found.meta.issuer !== pending.issuer) throw new Error(L.wsErrStale);
             const res = await postForm(found.meta.token_endpoint, tokenForm({ code: back.code, verifier: pending.verifier, redirect: pending.redirect }));
             if (res.status >= 500) throw new Error(L.wsCloudUnavailable);
@@ -1165,7 +1189,7 @@ import {
         const run = async () => {
             const stored = await secret('get', cloudSecretKey(account)).catch(() => null);
             if (!stored || !stored.ok) throw cloudSignedOut(account);
-            const found = await cloudMeta();
+            const found = await issuerMeta(account.issuer);
             const res = await postForm(found.meta.token_endpoint, tokenForm({ refresh: stored.value }));
             const t = res.status === 200 ? tokensOf(res.json, stored.value) : null;
             if (t) {
@@ -1212,7 +1236,7 @@ import {
     async function refreshCloud(account, wscOrgs) {
         const me = await cloudApi(account, 'GET', account.api + '/v1/me');
         if (!Array.isArray(wscOrgs)) {
-            const found = await cloudMeta();
+            const found = await issuerMeta(account.issuer);
             const info = found.meta.userinfo_endpoint ? await cloudApi(account, 'GET', found.meta.userinfo_endpoint).catch(() => null) : null;
             wscOrgs = info && Array.isArray(info.wsc_orgs) ? info.wsc_orgs : [];
         }
@@ -1322,7 +1346,7 @@ import {
     async function signOutCloud(account) {
         try {
             const stored = await secret('get', cloudSecretKey(account)).catch(() => null);
-            const found = stored && stored.ok ? await cloudMeta().catch(() => null) : null;
+            const found = stored && stored.ok ? await issuerMeta(account.issuer).catch(() => null) : null;
             if (found && found.meta.revocation_endpoint)
                 await postForm(found.meta.revocation_endpoint, { token: stored.value, token_type_hint: 'refresh_token', client_id: CLOUD.client }).catch(() => null);
         } finally {

@@ -16,6 +16,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ISS = "https://account.worksuitecloud.com/oauth";
 const SITE = "https://worksuitecloud.com";
 const T7 = "https://t7.worksuitecloud.com";
+const AUTH = "https://auth.worksuitecloud.com";
 
 const store = {};
 globalThis.localStorage = {
@@ -48,7 +49,7 @@ const link = (url) => reply("worksuite:link", url);
 
 /* WorkSuite Cloud and the instance */
 const cloud = { orgUrl: T7, accountState: "ACTIVE", meFails: 0, codes: {}, refresh: new Set(), revoked: [], requests: [],
-                gateway: null, gatewayAnswer: null, handed: {}, access: new Set() };
+                gateway: null, gatewayAnswer: null, handed: {}, access: new Set(), native: null };
 const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const tokens = (extra) => {
   const r = "refresh-" + Math.random().toString(36).slice(2);
@@ -68,6 +69,13 @@ globalThis.fetch = async (url, opts) => {
   const bearer = (headers.Authorization || "").replace(/^Bearer /, "");
   if (url === SITE + "/.well-known/worksuite")
     return json(200, { product: "WorkSuite", deployment: "CLOUD", auth: { mode: "oidc", issuer: ISS, client_id: "worksuite-desktop" }, endpoints: { api: SITE + "/api" } });
+  /* SSO Phase D: OneAuth's answer for Office (404 on an older Cloud, as by default here) */
+  if (url === SITE + "/api/v1/native-apps/worksuite-office/config" && cloud.native)
+    return json(200, { schema: 1, client_id: "worksuite-office", issuer: cloud.native, accepted_issuers: [ISS, AUTH], policy: null, methods: ["browser"], enabled: true, device_code: false, ttl: 300 });
+  if (url === AUTH + "/.well-known/openid-configuration")
+    return json(200, { issuer: AUTH, authorization_endpoint: AUTH + "/authorize", token_endpoint: AUTH + "/token", revocation_endpoint: AUTH + "/revoke",
+                       userinfo_endpoint: AUTH + "/userinfo", code_challenge_methods_supported: ["S256"] });
+  if (url === AUTH + "/token") return json(400, { error: "invalid_grant", error_description: "The refresh token is not valid." });
   if (url === ISS + "/.well-known/openid-configuration")
     return json(200, { issuer: ISS, authorization_endpoint: ISS + "/authorize", token_endpoint: ISS + "/token", revocation_endpoint: ISS + "/revoke",
                        userinfo_endpoint: ISS + "/userinfo", code_challenge_methods_supported: ["S256"] });
@@ -205,6 +213,30 @@ test("Cloud's API gets X-WS-Org; a refused access token is refreshed once and th
   assert.notEqual(secrets["worksuite-cloud:" + ISS + "|42"], old);
   assert.ok(cloud.refresh.has(secrets["worksuite-cloud:" + ISS + "|42"]));
   assert.deepEqual(await WS.cloudStorage(fresh), { used: 1048576, limit: 2147483648 });
+});
+
+test("SSO Phase D: new sign-ins move to the auth issuer, the existing sign-in still refreshes where it was made", async () => {
+  const [c] = WS.cloudAccounts();
+  cloud.native = AUTH;
+  delete store["ws:cloud:meta"];
+  try {
+    const before = cloud.requests.length;
+    cloud.meFails = 1;
+    const fresh = await WS.refreshCloud(c);
+    assert.equal(fresh.state, "ready");
+    const since = cloud.requests.slice(before);
+    const refreshed = since.filter((r) => r.form && r.form.grant_type === "refresh_token");
+    assert.equal(refreshed.length, 1);
+    assert.equal(refreshed[0].url, ISS + "/token");
+    assert.equal(since.some((r) => r.url === AUTH + "/token"), false);
+    // where a new sign-in would go now
+    assert.equal(JSON.parse(store["ws:cloud:meta"]).meta.issuer, AUTH);
+    assert.ok(cloud.refresh.has(secrets["worksuite-cloud:" + ISS + "|42"]));
+  } finally {
+    cloud.native = null;
+    delete store["ws:cloud:meta"];
+    for (const k of Object.keys(store)) if (k.startsWith("ws:cloud:meta:")) delete store[k];
+  }
 });
 
 test("signing in again while signed in to Cloud: straight to the workspace, already here", async () => {

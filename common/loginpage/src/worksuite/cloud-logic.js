@@ -39,6 +39,8 @@ export const CLOUD = Object.freeze({
   scope: "openid profile email offline_access wsc_orgs",
   redirect: "worksuiteoffice://auth/callback",
   discovery: "/.well-known/worksuite",
+  /* SSO Phase D (worksuite-cloud docs/sso-phase-d-native-apps.md): where WorkSuite Office's new sign-ins go. */
+  native: "/v1/native-apps/worksuite-office/config",
 });
 
 /* How long the issuer's metadata is used before it is asked for again. */
@@ -59,8 +61,20 @@ export function isCloudUrl(raw) {
 }
 
 /*
+ * The issuer OneAuth names for WorkSuite Office's NEW sign-ins (GET <api>/v1/native-apps/worksuite-office/config),
+ * when it is on Cloud's own hosts; null otherwise (an older Cloud answers 404, and the discovery document decides).
+ * An existing sign-in is never moved by it: it is refreshed and revoked at the issuer it was made under
+ * (account.issuer), because OneAuth refuses a refresh at another issuer.
+ */
+export function nativeIssuer(json) {
+  if (!json || typeof json !== "object" || json.schema !== 1 || json.client_id !== CLOUD.client) return null;
+  return isCloudUrl(json.issuer) ? trim(json.issuer) : null;
+}
+
+/*
  * The issuer and API from Cloud's discovery document, where they are Cloud's own; the built-in ones otherwise.
- * (deployment CLOUD, auth.mode oidc, auth.issuer, endpoints.api)
+ * (deployment CLOUD, auth.mode oidc, auth.issuer, endpoints.api). The document is WorkSuite Desktop's; for new
+ * sign-ins cloudConfigFor puts OneAuth's answer for WorkSuite Office first.
  */
 export function cloudConfig(doc) {
   const out = { issuer: CLOUD.issuer, api: CLOUD.api };
@@ -69,6 +83,14 @@ export function cloudConfig(doc) {
   const endpoints = doc.endpoints && typeof doc.endpoints === "object" ? doc.endpoints : {};
   if (auth.mode === "oidc" && isCloudUrl(auth.issuer)) out.issuer = trim(auth.issuer);
   if (isCloudUrl(endpoints.api)) out.api = trim(endpoints.api);
+  return out;
+}
+
+/* cloudConfig, with OneAuth's own answer for WorkSuite Office first. */
+export function cloudConfigFor(doc, native) {
+  const out = cloudConfig(doc);
+  const iss = nativeIssuer(native);
+  if (iss) out.issuer = iss;
   return out;
 }
 
